@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <SFML/Graphics.hpp>
+#include <SFML/Audio.hpp>
 #include <SFPhysics.h>
 
 using namespace std;
@@ -46,6 +47,7 @@ struct Barrel {
     int dirX;
     float velX;
     float velY;
+    float rotationDeg;
     bool dropping;
     bool wallBouncing;
     int lastLandedFloorIndex;
@@ -57,12 +59,120 @@ struct HammerItem {
     bool active;
 };
 
+// Loads and tracks all sprite textures with fallback flags
+struct GameAssets {
+    Texture platformTex, ladderTex, barrelTex, playerTex, playerHammerTex, bossTex, hammerTex;
+    bool hasPlatform = false;
+    bool hasLadder = false;
+    bool hasBarrel = false;
+    bool hasPlayer = false;
+    bool hasPlayerHammer = false;
+    bool hasBoss = false;
+    bool hasHammer = false;
+
+    void LoadAll() {
+        hasPlatform = platformTex.loadFromFile("assets/platform.png");
+        if (hasPlatform) platformTex.setRepeated(true);
+
+        hasLadder = ladderTex.loadFromFile("assets/ladder.png");
+        if (hasLadder) ladderTex.setRepeated(true);
+
+        hasBarrel = barrelTex.loadFromFile("assets/barrel.png");
+        hasPlayer = playerTex.loadFromFile("assets/player.png");
+        hasPlayerHammer = playerHammerTex.loadFromFile("assets/player_hammer.png");
+        hasBoss = bossTex.loadFromFile("assets/donkey_kong.png");
+        hasHammer = hammerTex.loadFromFile("assets/hammer.png");
+    }
+};
+
+// Loads and manages sound effects and looping background music
+struct GameSounds {
+    SoundBuffer jumpBuf, hammerPickBuf, smashBuf, clearBuf, gameOverBuf;
+    Sound jumpSnd, hammerPickSnd, smashSnd, clearSnd, gameOverSnd;
+    Music bgm;
+
+    bool hasJump = false;
+    bool hasHammerPick = false;
+    bool hasSmash = false;
+    bool hasClear = false;
+    bool hasGameOver = false;
+    bool hasBgm = false;
+
+    void LoadAll() {
+        if ((hasJump = jumpBuf.loadFromFile("assets/jump.wav"))) {
+            jumpSnd.setBuffer(jumpBuf);
+            jumpSnd.setVolume(60.0f);
+        }
+        if ((hasHammerPick = hammerPickBuf.loadFromFile("assets/hammer_pick.wav"))) {
+            hammerPickSnd.setBuffer(hammerPickBuf);
+            hammerPickSnd.setVolume(70.0f);
+        }
+        if ((hasSmash = smashBuf.loadFromFile("assets/smash.wav"))) {
+            smashSnd.setBuffer(smashBuf);
+            smashSnd.setVolume(80.0f);
+        }
+        if ((hasClear = clearBuf.loadFromFile("assets/clear.wav"))) {
+            clearSnd.setBuffer(clearBuf);
+            clearSnd.setVolume(80.0f);
+        }
+        if ((hasGameOver = gameOverBuf.loadFromFile("assets/gameover.wav"))) {
+            gameOverSnd.setBuffer(gameOverBuf);
+            gameOverSnd.setVolume(75.0f);
+        }
+        if ((hasBgm = bgm.openFromFile("assets/bgm.ogg"))) {
+            bgm.setLoop(true);
+            bgm.setVolume(60.0f);
+        }
+    }
+};
+
+// Draws a sprite scaled to targetSize with optional horizontal flip and rotation
+void DrawFittedSprite(RenderWindow& window, const Texture& tex, Vector2f center, Vector2f targetSize, int facingDir = 1, float rotationDeg = 0.0f) {
+    Sprite sprite(tex);
+    Vector2u texSize = tex.getSize();
+    if (texSize.x == 0 || texSize.y == 0) return;
+
+    sprite.setOrigin(texSize.x / 2.0f, texSize.y / 2.0f);
+    sprite.setPosition(center);
+    float scaleX = targetSize.x / static_cast<float>(texSize.x);
+    float scaleY = targetSize.y / static_cast<float>(texSize.y);
+    sprite.setScale(scaleX * facingDir, scaleY);
+    sprite.setRotation(rotationDeg);
+    window.draw(sprite);
+}
+
+// Draws a repeating tiled texture horizontally (platforms) or vertically (ladders)
+void DrawTiledSprite(RenderWindow& window, const Texture& tex, Vector2f center, Vector2f targetSize, bool horizontal) {
+    Sprite sprite(tex);
+    Vector2u texSize = tex.getSize();
+    if (texSize.x == 0 || texSize.y == 0) return;
+
+    sprite.setOrigin(targetSize.x / 2.0f, targetSize.y / 2.0f);
+    sprite.setPosition(center);
+    if (horizontal) {
+        float scaleY = targetSize.y / static_cast<float>(texSize.y);
+        int texRectW = static_cast<int>(targetSize.x / scaleY);
+        sprite.setTextureRect(IntRect(0, 0, texRectW, static_cast<int>(texSize.y)));
+        sprite.setOrigin(texRectW / 2.0f, texSize.y / 2.0f);
+        sprite.setScale(scaleY, scaleY);
+    }
+    else {
+        float scaleX = targetSize.x / static_cast<float>(texSize.x);
+        int texRectH = static_cast<int>(targetSize.y / scaleX);
+        sprite.setTextureRect(IntRect(0, 0, static_cast<int>(texSize.x), texRectH));
+        sprite.setOrigin(texSize.x / 2.0f, texRectH / 2.0f);
+        sprite.setScale(scaleX, scaleX);
+    }
+    window.draw(sprite);
+}
+
 void AddPlatform(World& world, vector<PhysicsRectangle*>& platforms, Vector2f size, Vector2f center) {
     PhysicsRectangle* plat = new PhysicsRectangle();
     plat->setSize(size);
     plat->setOrigin(size.x / 2.0f, size.y / 2.0f);
     plat->setCenter(center);
     plat->setStatic(true);
+    plat->setRestitution(0.0f);
     plat->setFillColor(Color(200, 50, 50));
     world.AddPhysicsBody(*plat);
     platforms.push_back(plat);
@@ -75,33 +185,50 @@ void AddLadder(vector<RectangleShape>& ladders, Vector2f pos, float height = 104
     ladders.push_back(ladder);
 }
 
-bool CanClimbLadder(PhysicsRectangle& player, const vector<RectangleShape>& ladders, bool upPressed, bool downPressed) {
-    FloatRect playerBounds = player.getGlobalBounds();
-    FloatRect climbZone(
-        playerBounds.left + 2.0f,
-        playerBounds.top,
-        playerBounds.width - 4.0f,
-        playerBounds.height
-    );
+// Finds a valid ladder to climb based on player position and Up/Down input
+const RectangleShape* FindLadderToClimb(
+    PhysicsRectangle& player,
+    const vector<RectangleShape>& ladders,
+    bool upPressed,
+    bool downPressed
+) {
+    float px = player.getCenter().x;
+    float halfH = player.getSize().y / 2.0f;
+    float playerTop = player.getCenter().y - halfH;
+    float playerBottom = player.getCenter().y + halfH;
 
     for (const RectangleShape& ladder : ladders) {
-        FloatRect ladderZone = ladder.getGlobalBounds();
-        if (downPressed && !upPressed) {
-            ladderZone.top -= 22.0f;
-            ladderZone.height += 26.0f;
-        }
-        else {
-            ladderZone.top -= 14.0f;
-            ladderZone.height += 22.0f;
+        FloatRect lb = ladder.getGlobalBounds();
+        float ladderLeft = lb.left;
+        float ladderRight = lb.left + lb.width;
+        float ladderTop = lb.top;
+        float ladderBottom = lb.top + lb.height;
+
+        if (px < ladderLeft - 6.0f || px > ladderRight + 6.0f) {
+            continue;
         }
 
-        if (climbZone.intersects(ladderZone)) {
-            return true;
+        if (upPressed && !downPressed) {
+            if (playerBottom >= ladderTop && playerTop <= ladderBottom) {
+                return &ladder;
+            }
+        }
+        else if (downPressed && !upPressed) {
+            // Only grab downward if player feet are still above the ladder bottom
+            if (playerBottom >= ladderTop - 8.0f && playerBottom < ladderBottom - 8.0f) {
+                return &ladder;
+            }
+        }
+        else if (upPressed || downPressed) {
+            if (playerBottom >= ladderTop && playerTop <= ladderBottom) {
+                return &ladder;
+            }
         }
     }
-    return false;
+    return nullptr;
 }
 
+// Checks whether the player is currently resting on top of any platform
 bool IsStandingOnPlatform(PhysicsRectangle& player, vector<PhysicsRectangle*>& platforms, bool isJumping) {
     if (isJumping) return false;
 
@@ -127,6 +254,7 @@ bool IsStandingOnPlatform(PhysicsRectangle& player, vector<PhysicsRectangle*>& p
     return false;
 }
 
+// Snaps player feet cleanly onto the platform surface to prevent sinking
 void SnapToPlatformTopIfNeeded(PhysicsRectangle& player, vector<PhysicsRectangle*>& platforms) {
     float halfW = player.getSize().x / 2.0f - 2.0f;
     float halfH = player.getSize().y / 2.0f;
@@ -147,6 +275,7 @@ void SnapToPlatformTopIfNeeded(PhysicsRectangle& player, vector<PhysicsRectangle
     }
 }
 
+// Pushes the player out of platform overlap when exiting a ladder
 void ResolvePlatformOverlapIfNotClimbing(PhysicsRectangle& player, vector<PhysicsRectangle*>& platforms) {
     float halfW = player.getSize().x / 2.0f - 2.0f;
     float halfH = player.getSize().y / 2.0f;
@@ -178,6 +307,7 @@ void ResolvePlatformOverlapIfNotClimbing(PhysicsRectangle& player, vector<Physic
     }
 }
 
+// Accurate circle-vs-AABB overlap test for barrel and player collision
 bool CheckCircleRectOverlap(Vector2f circleCenter, float radius, FloatRect rect) {
     float closestX = max(rect.left, min(circleCenter.x, rect.left + rect.width));
     float closestY = max(rect.top, min(circleCenter.y, rect.top + rect.height));
@@ -228,6 +358,7 @@ bool OverlapsOtherHammer(const FloatRect& hammerRect, const vector<HammerItem>& 
     return false;
 }
 
+// Spawns a hammer on a random non-boss platform while avoiding ladders and other hammers
 void SpawnHammerRandomly(
     vector<HammerItem>& hammers,
     vector<PhysicsRectangle*>& platforms,
@@ -338,6 +469,12 @@ int main() {
     window.setView(View(FloatRect(0.f, 0.f, 800.f, 600.f)));
     window.setKeyRepeatEnabled(false);
 
+    GameAssets assets;
+    assets.LoadAll();
+
+    GameSounds sounds;
+    sounds.LoadAll();
+
     World world(Vector2f(0, GRAVITY));
 
     vector<PhysicsRectangle*> platforms;
@@ -354,11 +491,11 @@ int main() {
     AddPlatform(world, platforms, Vector2f(220, 20), Vector2f(400, 80));  // 5: Floor 6 (Boss)
 
     // 2. Ladders connecting each floor cleanly
-    AddLadder(ladders, Vector2f(580, 458), 104.0f); // Floor 1 -> 2
-    AddLadder(ladders, Vector2f(200, 358), 104.0f); // Floor 2 -> 3
-    AddLadder(ladders, Vector2f(580, 258), 104.0f); // Floor 3 -> 4
-    AddLadder(ladders, Vector2f(200, 158), 104.0f); // Floor 4 -> 5
-    AddLadder(ladders, Vector2f(450, 68), 94.0f);   // Floor 5 -> 6
+    AddLadder(ladders, Vector2f(580, 458), 102.0f); // Floor 1 -> 2
+    AddLadder(ladders, Vector2f(200, 358), 102.0f); // Floor 2 -> 3
+    AddLadder(ladders, Vector2f(580, 258), 102.0f); // Floor 3 -> 4
+    AddLadder(ladders, Vector2f(200, 158), 102.0f); // Floor 4 -> 5
+    AddLadder(ladders, Vector2f(450, 68), 92.0f);   // Floor 5 -> 6
 
     // 3. Screen boundaries
     PhysicsRectangle leftWall, rightWall;
@@ -374,13 +511,15 @@ int main() {
     rightWall.setStatic(true);
     world.AddPhysicsBody(rightWall);
 
-    // 4. Player (Jumpman) standing directly on Floor 1 top (top y = 560, height = 32 -> center y = 544)
+    // 4. Player (Jumpman) standing directly on Floor 1 top
     PhysicsRectangle player;
     player.setSize(Vector2f(24, 32));
     player.setOrigin(12.f, 16.f);
     player.setCenter(Vector2f(100.0f, 544.0f));
     player.setFillColor(Color::Blue);
+    player.setRestitution(0.0f);
     world.AddPhysicsBody(player);
+    int playerFacingDir = 1; // 1 = right, -1 = left
 
     // 5. Hammers & Boss aligned on platforms
     bool hasHammer = false;
@@ -391,7 +530,6 @@ int main() {
 
     SpawnHammerRandomly(hammers, platforms, ladders, MAX_HAMMERS_NORMAL);
 
-    // Floor 6 top is y = 70 -> boss height 40 -> y = 30
     RectangleShape bossShape(Vector2f(36, 40));
     bossShape.setFillColor(Color(180, 50, 120));
     bossShape.setPosition(360.0f, 30.0f);
@@ -406,9 +544,9 @@ int main() {
     Text hudText;
     if (fontLoaded) {
         hudText.setFont(uiFont);
-        hudText.setCharacterSize(18);
+        hudText.setCharacterSize(15);
         hudText.setFillColor(Color::White);
-        hudText.setPosition(20.0f, 15.0f);
+        hudText.setPosition(15.0f, 6.0f);
     }
 
     Text statusText;
@@ -444,7 +582,7 @@ int main() {
             "CONTROLS:\n"
             "  Left / Right : Move   |   Up / Down : Climb Ladders   |   Space : Jump\n\n"
             "HAMMER ITEM:\n"
-            "  Pick up yellow hammers to smash barrels and defeat the boss.\n\n"
+            "  Pick up the hammers to smash barrels and defeat the boss.\n\n"
             "SCORING:\n"
             "  +" + to_string(HAMMER_BARREL_SCORE) + " pts per barrel smashed with a hammer\n"
             "  +" + to_string(TIME_BONUS_PER_SEC) + " pts per remaining second when you clear faster\n\n"
@@ -464,16 +602,17 @@ int main() {
 
     bool isGrounded = true;
     bool isClimbing = false;
+    const RectangleShape* activeLadder = nullptr;
     bool isJumping = false;
     bool spaceMustBeReleased = false;
     bool restartPressedLastFrame = false;
     float jumpStartY = 544.0f;
-    float climbStartBottomY = 560.0f;
     long jumpGraceMS = 0;
     long climbExitCooldownMS = 0;
 
+    // Handles player landing on platforms and head-bonk prevention during jumps
     player.onCollision = [&](PhysicsBodyCollisionResult result) {
-        if (isClimbing || isJumping) return;
+        if (isClimbing) return;
 
         for (PhysicsRectangle* plat : platforms) {
             if (result.object2 == *plat) {
@@ -485,13 +624,17 @@ int main() {
 
                 if (player.getVelocity().y < 0.0f && playerTop >= platBottom - 14.0f) {
                     isGrounded = false;
-                    player.setVelocity(Vector2f(player.getVelocity().x, 0.15f));
+                    isJumping = false;
+                    player.setVelocity(Vector2f(player.getVelocity().x, 0.05f));
                     continue;
                 }
 
-                if (jumpGraceMS <= 0 && playerBottom <= platTop + 8.0f && player.getVelocity().y >= 0.0f) {
+                if (jumpGraceMS <= 0 && playerBottom <= platTop + 10.0f && player.getVelocity().y >= 0.0f) {
                     isGrounded = true;
+                    isJumping = false;
                     isClimbing = false;
+                    activeLadder = nullptr;
+                    player.setCenter(Vector2f(player.getCenter().x, platTop - halfH));
                     player.setVelocity(Vector2f(player.getVelocity().x, 0.0f));
                 }
             }
@@ -505,10 +648,12 @@ int main() {
     Clock clock;
     Time lastTime = clock.getElapsedTime();
 
+    // Resets player, barrels, hammers, timer, score, and BGM state
     auto ResetGame = [&](GameState nextState) {
         player.setCenter(Vector2f(100.0f, 544.0f));
         player.setVelocity(Vector2f(0.0f, 0.0f));
         player.setFillColor(Color::Blue);
+        playerFacingDir = 1;
 
         ClearBarrels(barrels);
         ClearHammers(hammers);
@@ -525,14 +670,23 @@ int main() {
 
         isGrounded = true;
         isClimbing = false;
+        activeLadder = nullptr;
         isJumping = false;
         spaceMustBeReleased = true;
         jumpStartY = 544.0f;
-        climbStartBottomY = 560.0f;
         jumpGraceMS = 150;
         climbExitCooldownMS = 0;
         gameState = nextState;
         lastTime = clock.getElapsedTime();
+
+        if (sounds.hasBgm) {
+            if (nextState == GameState::Playing) {
+                sounds.bgm.play();
+            }
+            else {
+                sounds.bgm.stop();
+            }
+        }
         };
 
     while (window.isOpen()) {
@@ -586,6 +740,8 @@ int main() {
                 if (remainingTime <= 0.0f) {
                     remainingTime = 0.0f;
                     gameState = GameState::TimeOut;
+                    if (sounds.hasBgm) sounds.bgm.stop();
+                    if (sounds.hasGameOver) sounds.gameOverSnd.play();
                 }
 
                 if (hasHammer) {
@@ -607,6 +763,7 @@ int main() {
                     hammerSpawnTimer = 0;
                 }
 
+                // Spawn a new barrel at Floor 5 on a fixed interval
                 barrelSpawnTimer += deltaMS;
                 if (barrelSpawnTimer >= BARREL_SPAWN_INTERVAL) {
                     barrelSpawnTimer = 0;
@@ -624,6 +781,7 @@ int main() {
                     newBarrel.dirX = -1;
                     newBarrel.velX = -BARREL_SPEED;
                     newBarrel.velY = 0.0f;
+                    newBarrel.rotationDeg = 0.0f;
                     newBarrel.dropping = false;
                     newBarrel.wallBouncing = false;
                     newBarrel.lastLandedFloorIndex = 4; // Floor 5 (top y = 160)
@@ -631,34 +789,33 @@ int main() {
                     barrels.push_back(newBarrel);
                 }
 
+                // Ladder climbing detection and state transition
                 bool wasClimbing = isClimbing;
                 bool upPressed = Keyboard::isKeyPressed(Keyboard::Up);
                 bool downPressed = Keyboard::isKeyPressed(Keyboard::Down);
-                bool nearLadder = CanClimbLadder(player, ladders, upPressed, downPressed);
+                const RectangleShape* foundLadder = FindLadderToClimb(player, ladders, upPressed, downPressed);
 
-                if (nearLadder && (upPressed || downPressed) && climbExitCooldownMS <= 0) {
-                    if (!isClimbing) {
-                        climbStartBottomY = player.getCenter().y + (player.getSize().y / 2.0f);
-                        if (downPressed && !upPressed) {
-                            player.setCenter(Vector2f(player.getCenter().x, player.getCenter().y + 8.0f));
-                        }
-                    }
+                if (!isClimbing && foundLadder != nullptr && (upPressed || downPressed) && climbExitCooldownMS <= 0) {
+                    activeLadder = foundLadder;
                     isClimbing = true;
                     isGrounded = false;
                     isJumping = false;
                 }
-                else if (!nearLadder && !upPressed) {
-                    isClimbing = false;
-                }
 
                 Vector2f vel(0.0f, 0.0f);
 
-                if (isClimbing) {
+                if (isClimbing && activeLadder != nullptr) {
+                    FloatRect lb = activeLadder->getGlobalBounds();
+                    float ladderTop = lb.top;
+                    float ladderBottom = lb.top + lb.height;
+
                     if (Keyboard::isKeyPressed(Keyboard::Left)) {
                         vel.x = -PLAYER_SPEED * 0.5f;
+                        playerFacingDir = -1;
                     }
                     else if (Keyboard::isKeyPressed(Keyboard::Right)) {
                         vel.x = PLAYER_SPEED * 0.5f;
+                        playerFacingDir = 1;
                     }
 
                     if (upPressed) {
@@ -668,51 +825,41 @@ int main() {
                         vel.y = CLIMB_SPEED;
                     }
 
-                    player.setVelocity(Vector2f(0.0f, 0.0f));
-                    player.setCenter(Vector2f(
-                        player.getCenter().x + vel.x * deltaMS,
-                        player.getCenter().y + vel.y * deltaMS
-                    ));
-
                     float halfH = player.getSize().y / 2.0f;
-                    float playerBottom = player.getCenter().y + halfH;
-                    bool exitedLadder = false;
+                    float nextX = player.getCenter().x + vel.x * deltaMS;
+                    float nextY = player.getCenter().y + vel.y * deltaMS;
 
-                    for (PhysicsRectangle* plat : platforms) {
-                        float platTop = plat->getCenter().y - (plat->getSize().y / 2.0f);
-                        float platLeft = plat->getCenter().x - (plat->getSize().x / 2.0f);
-                        float platRight = plat->getCenter().x + (plat->getSize().x / 2.0f);
-                        bool withinPlatX = (player.getCenter().x + 14.0f >= platLeft) && (player.getCenter().x - 14.0f <= platRight);
-
-                        bool isUpperPlatform = platTop < (climbStartBottomY - 25.0f);
-                        if (upPressed && isUpperPlatform && withinPlatX && playerBottom <= platTop + 6.0f && playerBottom >= platTop - 16.0f) {
-                            player.setCenter(Vector2f(player.getCenter().x, platTop - halfH));
-                            player.setVelocity(Vector2f(vel.x, 0.0f));
-                            isClimbing = false;
-                            isGrounded = true;
-                            isJumping = false;
-                            climbExitCooldownMS = 350;
-                            exitedLadder = true;
-                            break;
-                        }
-
-                        bool isLowerPlatform = platTop > (climbStartBottomY + 25.0f);
-                        if (downPressed && isLowerPlatform && withinPlatX && playerBottom >= platTop - 2.0f && playerBottom <= platTop + 16.0f) {
-                            player.setCenter(Vector2f(player.getCenter().x, platTop - halfH));
-                            player.setVelocity(Vector2f(vel.x, 0.0f));
-                            isClimbing = false;
-                            isGrounded = true;
-                            isJumping = false;
-                            climbExitCooldownMS = 250;
-                            exitedLadder = true;
-                            break;
-                        }
-                    }
-
-                    if (!exitedLadder && !CanClimbLadder(player, ladders, upPressed, downPressed)) {
+                    // Clamp and exit at the top of the ladder onto the upper platform
+                    if (upPressed && (nextY + halfH) <= ladderTop + 2.0f) {
+                        player.setCenter(Vector2f(nextX, ladderTop - halfH));
+                        player.setVelocity(Vector2f(0.0f, 0.0f));
                         isClimbing = false;
-                        climbExitCooldownMS = 200;
-                        ResolvePlatformOverlapIfNotClimbing(player, platforms);
+                        isGrounded = true;
+                        isJumping = false;
+                        activeLadder = nullptr;
+                        climbExitCooldownMS = 250;
+                    }
+                    // Clamp and exit at the bottom of the ladder to prevent falling through the floor
+                    else if (downPressed && (nextY + halfH) >= ladderBottom) {
+                        player.setCenter(Vector2f(nextX, ladderBottom - halfH));
+                        player.setVelocity(Vector2f(0.0f, 0.0f));
+                        isClimbing = false;
+                        isGrounded = true;
+                        isJumping = false;
+                        activeLadder = nullptr;
+                        climbExitCooldownMS = 250;
+                    }
+                    else {
+                        player.setVelocity(Vector2f(0.0f, 0.0f));
+                        player.setCenter(Vector2f(nextX, nextY));
+
+                        // Release ladder if player walks horizontally off its bounds
+                        if (nextX < lb.left - 8.0f || nextX > lb.left + lb.width + 8.0f) {
+                            isClimbing = false;
+                            activeLadder = nullptr;
+                            climbExitCooldownMS = 200;
+                            ResolvePlatformOverlapIfNotClimbing(player, platforms);
+                        }
                     }
                 }
                 else {
@@ -729,17 +876,21 @@ int main() {
 
                     if (Keyboard::isKeyPressed(Keyboard::Left)) {
                         vel.x = -PLAYER_SPEED;
+                        playerFacingDir = -1;
                     }
                     else if (Keyboard::isKeyPressed(Keyboard::Right)) {
                         vel.x = PLAYER_SPEED;
+                        playerFacingDir = 1;
                     }
                     else {
                         vel.x = 0.0f;
                     }
 
+                    // Cap maximum jump height
                     if (isJumping && (jumpStartY - player.getCenter().y) >= MAX_JUMP_HEIGHT) {
                         isJumping = false;
                         player.setCenter(Vector2f(player.getCenter().x, jumpStartY - MAX_JUMP_HEIGHT));
+                        vel.y = 0.0f;
                     }
 
                     bool standingNow = IsStandingOnPlatform(player, platforms, isJumping);
@@ -757,6 +908,7 @@ int main() {
                         isJumping = true;
                         spaceMustBeReleased = true;
                         jumpGraceMS = 120;
+                        if (sounds.hasJump) sounds.jumpSnd.play();
                     }
 
                     if (!isGrounded) {
@@ -773,11 +925,13 @@ int main() {
                     player.setVelocity(vel);
                 }
 
+                // Check hammer pickup
                 for (HammerItem& item : hammers) {
                     if (item.active && player.getGlobalBounds().intersects(item.shape.getGlobalBounds())) {
                         item.active = false;
                         item.shape.setPosition(Vector2f(-3000.0f, -3000.0f));
                         hasHammer = true;
+                        if (sounds.hasHammerPick) sounds.hammerPickSnd.play();
                         int activeCount = 0;
                         for (HammerItem& h : hammers) {
                             if (h.active) {
@@ -792,6 +946,7 @@ int main() {
                     }
                 }
 
+                // Check boss collision (win with hammer, game over otherwise)
                 if (bossAlive && player.getGlobalBounds().intersects(bossShape.getGlobalBounds())) {
                     if (hasHammer) {
                         hasHammer = false;
@@ -800,10 +955,14 @@ int main() {
                         int timeBonus = static_cast<int>(ceil(remainingTime)) * TIME_BONUS_PER_SEC;
                         finalScore = score + timeBonus;
                         gameState = GameState::Cleared;
+                        if (sounds.hasBgm) sounds.bgm.stop();
+                        if (sounds.hasClear) sounds.clearSnd.play();
                         cout << "[BOSS] Defeated with hammer! Final score=" << finalScore << endl;
                     }
                     else if (hammerCooldownMS <= 0) {
                         gameState = GameState::GameOver;
+                        if (sounds.hasBgm) sounds.bgm.stop();
+                        if (sounds.hasGameOver) sounds.gameOverSnd.play();
                     }
                 }
 
@@ -816,13 +975,13 @@ int main() {
 
                 const float barrelRadius = 12.0f;
 
+                // Update barrel rolling, dropping, wall bouncing, and player collision
                 for (size_t i = 0; i < barrels.size(); ++i) {
                     Barrel& b = barrels[i];
                     if (!b.active || b.body == nullptr) continue;
 
                     Vector2f bPos = b.body->getCenter();
 
-                    // Despawn when reaching the left end of Floor 1 (platforms[0], top y = 560)
                     if (b.lastLandedFloorIndex == 0 && !b.dropping && bPos.x <= SCREEN_BOUNCE_LEFT_X + 3.0f) {
                         b.active = false;
                         b.body->setCenter(Vector2f(-3000.0f, -3000.0f));
@@ -830,7 +989,6 @@ int main() {
                         continue;
                     }
 
-                    // 1. Drop down to the lower platform when reaching the end of the current platform
                     if (!b.dropping && b.lastLandedFloorIndex > 0) {
                         PhysicsRectangle* currentPlat = platforms[b.lastLandedFloorIndex];
                         float platLeft = currentPlat->getCenter().x - (currentPlat->getSize().x / 2.0f);
@@ -884,8 +1042,8 @@ int main() {
                         }
                     }
                     else {
-                        // 2. Roll along the platform
                         bPos.x += b.velX * deltaMS;
+                        b.rotationDeg += b.dirX * (deltaMS * 0.45f);
 
                         if (b.lastLandedFloorIndex >= 0 && b.lastLandedFloorIndex < static_cast<int>(platforms.size())) {
                             PhysicsRectangle* curPlat = platforms[b.lastLandedFloorIndex];
@@ -893,7 +1051,6 @@ int main() {
                             bPos.y = curPlatTop - barrelRadius;
                         }
 
-                        // 3. Bounce off the left/right screen edge and reverse direction along the platform
                         if (b.lastLandedFloorIndex > 0) {
                             if (bPos.x - barrelRadius <= SCREEN_BOUNCE_LEFT_X) {
                                 bPos.x = SCREEN_BOUNCE_LEFT_X + barrelRadius + 2.0f;
@@ -936,6 +1093,7 @@ int main() {
                             b.active = false;
                             b.body->setCenter(Vector2f(-3000.0f, -3000.0f));
                             b.body->setVelocity(Vector2f(0.0f, 0.0f));
+                            if (sounds.hasSmash) sounds.smashSnd.play();
                             cout << "[HAMMER] Smashed barrel! +" << HAMMER_BARREL_SCORE << " (Score: " << score << ")" << endl;
                             continue;
                         }
@@ -944,6 +1102,8 @@ int main() {
                         }
                         else {
                             gameState = GameState::GameOver;
+                            if (sounds.hasBgm) sounds.bgm.stop();
+                            if (sounds.hasGameOver) sounds.gameOverSnd.play();
                             break;
                         }
                     }
@@ -952,32 +1112,86 @@ int main() {
 
             window.clear(Color::Black);
 
+            // Draw platforms
             for (PhysicsRectangle* plat : platforms) {
-                window.draw(*plat);
+                if (assets.hasPlatform) {
+                    DrawTiledSprite(window, assets.platformTex, plat->getCenter(), plat->getSize(), true);
+                }
+                else {
+                    window.draw(*plat);
+                }
             }
 
+            // Draw ladders
             for (const RectangleShape& ladder : ladders) {
-                window.draw(ladder);
+                if (assets.hasLadder) {
+                    Vector2f ladderCenter(
+                        ladder.getPosition().x + ladder.getSize().x / 2.0f,
+                        ladder.getPosition().y + ladder.getSize().y / 2.0f
+                    );
+                    DrawTiledSprite(window, assets.ladderTex, ladderCenter, ladder.getSize(), false);
+                }
+                else {
+                    window.draw(ladder);
+                }
             }
 
+            // Draw hammers
             for (const HammerItem& item : hammers) {
                 if (item.active) {
-                    window.draw(item.shape);
+                    if (assets.hasHammer) {
+                        Vector2f itemCenter(
+                            item.shape.getPosition().x + item.shape.getSize().x / 2.0f,
+                            item.shape.getPosition().y + item.shape.getSize().y / 2.0f
+                        );
+                        DrawFittedSprite(window, assets.hammerTex, itemCenter, Vector2f(36.0f, 36.0f));
+                    }
+                    else {
+                        window.draw(item.shape);
+                    }
                 }
             }
 
+            // Draw Donkey Kong (Boss)
             if (bossAlive) {
-                window.draw(bossShape);
+                if (assets.hasBoss) {
+                    Vector2f bossCenter(
+                        bossShape.getPosition().x + bossShape.getSize().x / 2.0f,
+                        bossShape.getPosition().y + bossShape.getSize().y / 2.0f
+                    );
+                    DrawFittedSprite(window, assets.bossTex, bossCenter, Vector2f(64.0f, 56.0f));
+                }
+                else {
+                    window.draw(bossShape);
+                }
             }
 
+            // Draw barrels
             for (const Barrel& b : barrels) {
                 if (b.active && b.body != nullptr) {
-                    window.draw(*b.body);
+                    if (assets.hasBarrel) {
+                        float d = b.body->getRadius() * 2.2f;
+                        DrawFittedSprite(window, assets.barrelTex, b.body->getCenter(), Vector2f(d, d), 1, b.rotationDeg);
+                    }
+                    else {
+                        window.draw(*b.body);
+                    }
                 }
             }
 
-            window.draw(player);
+            // Draw player (hide hammer sprite while climbing ladders; flip horizontally to match movement)
+            if (hasHammer && !isClimbing && assets.hasPlayerHammer) {
+                Vector2f drawCenter(player.getCenter().x, player.getCenter().y - 6.0f);
+                DrawFittedSprite(window, assets.playerHammerTex, drawCenter, Vector2f(48.0f, 44.0f), -playerFacingDir);
+            }
+            else if (assets.hasPlayer) {
+                DrawFittedSprite(window, assets.playerTex, player.getCenter(), Vector2f(32.0f, 36.0f), playerFacingDir);
+            }
+            else {
+                window.draw(player);
+            }
 
+            // Render title overlay or active HUD / end-game status text
             if (fontLoaded) {
                 if (gameState == GameState::Title) {
                     window.draw(titleOverlay);
